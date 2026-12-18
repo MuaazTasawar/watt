@@ -9,9 +9,14 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata" // embed IANA zones so time.LoadLocation works on Windows/scratch images
 
+	"github.com/go-chi/chi/v5"
+
+	"github.com/MuaazTasawar/watt/backend/internal/auth"
 	"github.com/MuaazTasawar/watt/backend/internal/config"
 	"github.com/MuaazTasawar/watt/backend/internal/db"
+	"github.com/MuaazTasawar/watt/backend/internal/home"
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
 	"github.com/MuaazTasawar/watt/backend/migrations"
 )
@@ -63,6 +68,21 @@ func run() error {
 			return
 		}
 		httpx.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+
+	// --- Domain services ---
+	tokens := auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL)
+	authHandler := auth.NewHandler(auth.NewStore(pool), tokens)
+	homeHandler := home.NewHandler(home.NewStore(pool))
+
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Mount("/auth", authHandler.Routes())
+
+		api.Group(func(p chi.Router) {
+			p.Use(auth.Require(tokens))
+			p.Get("/me", authHandler.Me)
+			p.Mount("/homes", homeHandler.Routes())
+		})
 	})
 
 	return httpx.Serve(ctx, cfg.HTTPAddr, r, logger)

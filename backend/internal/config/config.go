@@ -87,7 +87,7 @@ func LoadAPI() (API, error) {
 		LogLevel:     r.level("WATT_LOG_LEVEL", slog.LevelInfo),
 		DatabaseURL:  r.required("WATT_DATABASE_URL"),
 		JWTSecret:    []byte(r.required("WATT_JWT_SECRET")),
-		JWTTTL:       r.duration("WATT_JWT_TTL", 24*time.Hour),
+		JWTTTL:       r.duration("WATT_JWT_TTL", 15*time.Minute),
 		MQTT:         r.mqtt(),
 		OpenMeteoURL: r.str("WATT_OPENMETEO_URL", "https://api.open-meteo.com/v1/forecast"),
 	}

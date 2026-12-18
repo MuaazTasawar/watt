@@ -35,7 +35,9 @@ func JSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if v != nil {
-		_ = json.NewEncoder(w).Encode(v)
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false) // API responses are not HTML; keep '<', '>' and '&' readable
+		_ = enc.Encode(v)
 	}
 }
 
