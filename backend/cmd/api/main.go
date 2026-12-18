@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,6 +20,8 @@ import (
 	"github.com/MuaazTasawar/watt/backend/internal/db"
 	"github.com/MuaazTasawar/watt/backend/internal/home"
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
+	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
+	"github.com/MuaazTasawar/watt/backend/internal/telemetry"
 	"github.com/MuaazTasawar/watt/backend/migrations"
 )
 
@@ -53,6 +57,32 @@ func run() error {
 		return err
 	}
 
+	// Persistent session: telemetry published while the API restarts (deploys,
+	// crashes) is queued by the broker and delivered when it comes back.
+	mq, err := mqttx.Connect(ctx, cfg.MQTT, mqttx.Options{
+		ClientID:          apiClientID(),
+		PersistentSession: true,
+	}, logger)
+	if err != nil {
+		return err
+	}
+	defer mq.Close()
+
+	// --- Domain services ---
+	tokens := auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL)
+	authHandler := auth.NewHandler(auth.NewStore(pool), tokens)
+	homeStore := home.NewStore(pool)
+	homeHandler := home.NewHandler(homeStore)
+
+	telemetryStore := telemetry.NewStore(pool)
+	hub := telemetry.NewHub()
+	ingestor := telemetry.NewIngestor(telemetryStore, homeStore, hub, logger)
+	if err := ingestor.Start(ctx, mq, 4); err != nil {
+		return err
+	}
+	telemetryHandler := telemetry.NewHandler(telemetryStore, hub)
+
+	// --- HTTP ---
 	r := httpx.NewRouter(logger)
 
 	// Liveness: the process is up.
@@ -67,13 +97,12 @@ func run() error {
 			httpx.Error(w, http.StatusServiceUnavailable, "database unavailable")
 			return
 		}
+		if !mq.Connected() {
+			httpx.Error(w, http.StatusServiceUnavailable, "mqtt broker unavailable")
+			return
+		}
 		httpx.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
-
-	// --- Domain services ---
-	tokens := auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL)
-	authHandler := auth.NewHandler(auth.NewStore(pool), tokens)
-	homeHandler := home.NewHandler(home.NewStore(pool))
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Mount("/auth", authHandler.Routes())
@@ -81,9 +110,26 @@ func run() error {
 		api.Group(func(p chi.Router) {
 			p.Use(auth.Require(tokens))
 			p.Get("/me", authHandler.Me)
-			p.Mount("/homes", homeHandler.Routes())
+			p.Mount("/homes", homeHandler.Routes(telemetryHandler.Mount))
 		})
 	})
 
 	return httpx.Serve(ctx, cfg.HTTPAddr, r, logger)
+}
+
+// apiClientID must be stable across restarts so the broker can resume the
+// persistent session, and unique per replica (two clients with one ID keep
+// kicking each other off). WATT_MQTT_CLIENT_ID overrides the hostname-based
+// default, e.g. for a fixed replica name in Kubernetes StatefulSets.
+func apiClientID() string {
+	if id := os.Getenv("WATT_MQTT_CLIENT_ID"); id != "" {
+		return id
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		b := make([]byte, 4)
+		_, _ = rand.Read(b)
+		host = hex.EncodeToString(b)
+	}
+	return "watt-api-" + host
 }

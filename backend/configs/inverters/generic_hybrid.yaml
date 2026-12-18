@@ -1,0 +1,29 @@
+# Register map for a generic hybrid (PV + battery + grid) inverter over Modbus TCP.
+#
+# Real inverters (Growatt, Deye/Sunsynk, Solis, Huawei, Inverex...) expose the
+# same quantities at different addresses/scales. Supporting a new brand means
+# adding one YAML file like this; no code changes.
+#
+# type:   uint16 | int16 | uint32 | int32   (32-bit values span two registers)
+# scale:  engineering value = raw * scale
+# kind:   holding | input
+name: generic_hybrid
+description: Generic hybrid inverter (also implemented by cmd/simulator)
+unit_id: 1
+word_order: high_first        # for 32-bit values: high_first | low_first
+grid_present_min_voltage: 150 # below this the grid is treated as down (outage)
+
+registers:
+  pv_power_w:       { address: 100, type: uint32, scale: 1,   kind: holding }
+  load_power_w:     { address: 102, type: uint32, scale: 1,   kind: holding }
+  grid_power_w:     { address: 104, type: int32,  scale: 1,   kind: holding } # + import / - export
+  battery_power_w:  { address: 106, type: int32,  scale: 1,   kind: holding } # + discharge / - charge
+  battery_soc_pct:  { address: 108, type: uint16, scale: 0.1, kind: holding }
+  grid_voltage_v:   { address: 109, type: uint16, scale: 0.1, kind: holding }
+  inverter_temp_c:  { address: 110, type: int16,  scale: 0.1, kind: holding }
+
+controls:
+  # 0 = self-use (default), 1 = force charge, 2 = force discharge, 3 = idle (battery held)
+  work_mode:                { address: 200, type: uint16, scale: 1, kind: holding }
+  battery_power_setpoint_w: { address: 201, type: uint16, scale: 1, kind: holding }
+  min_soc_pct:              { address: 202, type: uint16, scale: 1, kind: holding }
