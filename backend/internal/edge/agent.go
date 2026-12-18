@@ -6,6 +6,7 @@ package edge
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,7 +23,7 @@ import (
 )
 
 // Version is reported to the cloud in every batch and status message.
-const Version = "0.3.0"
+const Version = "0.6.0"
 
 // maxBuffer holds ~24h of readings at a 5s poll interval, so a home that loses
 // internet during a long outage still uploads its full history afterwards.
@@ -45,6 +46,12 @@ type Agent struct {
 
 	mu  sync.Mutex
 	buf []telemetry.Sample
+
+	// Control state (guarded by ctrlMu).
+	ctrlMu          sync.Mutex
+	active          *mqttx.Command // command currently driving the inverter
+	recent          *recentIDs
+	failsafePending bool // revert to self-use as soon as the inverter answers
 }
 
 // New validates configuration and loads the inverter register map.
@@ -66,6 +73,10 @@ func New(cfg config.Edge, logger *slog.Logger) (*Agent, error) {
 		rmap:   rmap,
 		reader: modbus.NewReader(cfg.ModbusURL, rmap),
 		logger: logger.With("home_id", cfg.HomeID),
+		recent: newRecentIDs(256),
+		// After a reboot we can't know what the last command was or whether
+		// it is still valid, so start from the safe default.
+		failsafePending: true,
 	}
 	// Sequence numbers start at the boot time so they keep increasing across
 	// restarts without persisting state.
@@ -90,6 +101,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.shutdown()
 			return nil
 		case <-poll.C:
+			a.enforceControl()
 			s, err := a.readSample()
 			if err != nil {
 				if time.Since(lastReadErr) > time.Minute { // don't flood logs while the inverter is down
@@ -124,6 +136,113 @@ func (a *Agent) connect(ctx context.Context) {
 		return
 	}
 	a.mq.Store(mq)
+	if err := mq.Subscribe(mqttx.CommandTopic(a.cfg.HomeID), 1, func(_ string, payload []byte) {
+		a.onCommand(ctx, payload)
+	}); err != nil {
+		a.logger.Error("subscribe to commands failed", "err", err)
+	}
+}
+
+// ---- Control ----
+
+// onCommand verifies, validates and applies a command from the cloud.
+func (a *Agent) onCommand(ctx context.Context, payload []byte) {
+	body, err := mqttx.Open(a.secret, payload)
+	if err != nil {
+		a.logger.Warn("rejected command: bad signature or envelope", "err", err)
+		return // can't trust the ID in an unsigned message, so no ack
+	}
+	var c mqttx.Command
+	if err := json.Unmarshal(body, &c); err != nil {
+		a.logger.Warn("rejected command: bad body", "err", err)
+		return
+	}
+
+	a.ctrlMu.Lock()
+	isNew := a.recent.Add(c.ID)
+	a.ctrlMu.Unlock()
+	if !isNew {
+		return // MQTT redelivery
+	}
+
+	if err := ValidateCommand(c, a.cfg.HomeID, time.Now()); err != nil {
+		a.logger.Warn("rejected command", "command_id", c.ID, "err", err)
+		a.ack(ctx, c.ID, mqttx.AckRejected, err.Error())
+		return
+	}
+	if err := a.applyToInverter(c.Mode, c.PowerW, c.MinSoC); err != nil {
+		a.logger.Error("apply command failed", "command_id", c.ID, "err", err)
+		a.ack(ctx, c.ID, mqttx.AckFailed, err.Error())
+		return
+	}
+
+	a.ctrlMu.Lock()
+	a.active = &c
+	a.failsafePending = false
+	a.ctrlMu.Unlock()
+	a.logger.Info("command applied", "command_id", c.ID, "mode", c.Mode, "power_w", c.PowerW,
+		"min_soc", c.MinSoC, "expires_at", c.ExpiresAt, "reason", c.Reason)
+	a.ack(ctx, c.ID, mqttx.AckApplied, "")
+}
+
+// applyToInverter writes limits first and the mode last, so the inverter
+// never runs a new mode with a stale setpoint.
+func (a *Agent) applyToInverter(mode string, powerW, minSoC float64) error {
+	if err := a.reader.WriteControl("min_soc_pct", minSoC); err != nil {
+		return err
+	}
+	if err := a.reader.WriteControl("battery_power_setpoint_w", powerW); err != nil {
+		return err
+	}
+	return a.reader.WriteControl("work_mode", modeRegister[mode])
+}
+
+// enforceControl is the watchdog, run every poll: it reverts to self-use when
+// the active command expires (e.g. the cloud is unreachable) and completes a
+// pending boot-time fail-safe once the inverter is reachable.
+func (a *Agent) enforceControl() {
+	a.ctrlMu.Lock()
+	expired := a.active != nil && time.Now().After(a.active.ExpiresAt)
+	pending := a.failsafePending
+	var expiredID string
+	if expired {
+		expiredID = a.active.ID
+	}
+	a.ctrlMu.Unlock()
+	if !expired && !pending {
+		return
+	}
+
+	if err := a.applyToInverter(mqttx.ModeSelfUse, 0, minAllowedSoC*2); err != nil {
+		return // inverter unreachable; try again next poll
+	}
+	a.ctrlMu.Lock()
+	if expired && a.active != nil && a.active.ID == expiredID {
+		a.active = nil
+	}
+	a.failsafePending = false
+	a.ctrlMu.Unlock()
+	if expired {
+		a.logger.Warn("command expired without renewal; reverted to self-use", "command_id", expiredID)
+	} else {
+		a.logger.Info("fail-safe: inverter set to self-use at startup")
+	}
+}
+
+func (a *Agent) ack(ctx context.Context, commandID, status, reason string) {
+	mq := a.mq.Load()
+	if mq == nil {
+		return
+	}
+	payload, err := mqttx.Seal(a.secret, mqttx.Ack{
+		CommandID: commandID, HomeID: a.cfg.HomeID, Status: status, Reason: reason, At: time.Now().UTC(),
+	})
+	if err != nil {
+		return
+	}
+	if err := mq.Publish(ctx, mqttx.AckTopic(a.cfg.HomeID), 1, false, payload); err != nil {
+		a.logger.Warn("publish ack failed", "command_id", commandID, "err", err)
+	}
 }
 
 func (a *Agent) status(online bool) telemetry.StatusMsg {

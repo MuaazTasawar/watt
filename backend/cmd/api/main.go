@@ -23,6 +23,7 @@ import (
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
 	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
 	"github.com/MuaazTasawar/watt/backend/internal/outage"
+	"github.com/MuaazTasawar/watt/backend/internal/plan"
 	"github.com/MuaazTasawar/watt/backend/internal/scheduler"
 	"github.com/MuaazTasawar/watt/backend/internal/telemetry"
 	"github.com/MuaazTasawar/watt/backend/internal/weather"
@@ -88,7 +89,8 @@ func run() error {
 		return err
 	}
 	ingestor.OnSamples(detector.Observe)
-	outageHandler := outage.NewHandler(outage.NewService(outageStore, detector), outageStore)
+	outageSvc := outage.NewService(outageStore, detector)
+	outageHandler := outage.NewHandler(outageSvc, outageStore)
 
 	if err := ingestor.Start(ctx, mq, 4); err != nil {
 		return err
@@ -99,9 +101,17 @@ func run() error {
 	forecastSvc := forecast.NewService(homeStore, telemetryStore, weather.NewClient(cfg.OpenMeteoURL), forecastStore, logger)
 	forecastHandler := forecast.NewHandler(forecastSvc, forecastStore)
 
+	planStore := plan.NewStore(pool)
+	planSvc := plan.NewService(homeStore, planStore, forecastStore, forecastSvc, outageSvc, telemetryStore, mq, logger)
+	if err := planSvc.StartAcks(ctx); err != nil {
+		return err
+	}
+	planHandler := plan.NewHandler(planSvc, planStore)
+
 	// --- Background jobs ---
 	jobs := scheduler.New(pool, logger)
 	jobs.Every(ctx, "forecasts", 15*time.Second, time.Hour, 10*time.Minute, forecastSvc.RunAll)
+	jobs.Every(ctx, "autopilot", 30*time.Second, plan.AutopilotPeriod(), 10*time.Minute, planSvc.RunAutopilot)
 
 	// --- HTTP ---
 	r := httpx.NewRouter(logger)
@@ -131,7 +141,8 @@ func run() error {
 		api.Group(func(p chi.Router) {
 			p.Use(auth.Require(tokens))
 			p.Get("/me", authHandler.Me)
-			p.Mount("/homes", homeHandler.Routes(telemetryHandler.Mount, forecastHandler.Mount, outageHandler.Mount))
+			p.Mount("/homes", homeHandler.Routes(
+				telemetryHandler.Mount, forecastHandler.Mount, outageHandler.Mount, planHandler.Mount))
 		})
 	})
 
