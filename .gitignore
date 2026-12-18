@@ -1,0 +1,34 @@
+# --- Secrets / env ---
+.env
+*.env.local
+deploy/mosquitto/passwd
+
+# --- Go ---
+backend/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# --- Flutter / Dart ---
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/build/
+app/.packages
+app/pubspec.lock.bak
+app/android/.gradle/
+app/android/local.properties
+app/ios/Pods/
+app/ios/.symlinks/
+app/**/GeneratedPluginRegistrant.*
+
+# --- Docker volumes ---
+.data/
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
