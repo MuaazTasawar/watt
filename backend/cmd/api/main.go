@@ -18,10 +18,13 @@ import (
 	"github.com/MuaazTasawar/watt/backend/internal/auth"
 	"github.com/MuaazTasawar/watt/backend/internal/config"
 	"github.com/MuaazTasawar/watt/backend/internal/db"
+	"github.com/MuaazTasawar/watt/backend/internal/forecast"
 	"github.com/MuaazTasawar/watt/backend/internal/home"
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
 	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
+	"github.com/MuaazTasawar/watt/backend/internal/scheduler"
 	"github.com/MuaazTasawar/watt/backend/internal/telemetry"
+	"github.com/MuaazTasawar/watt/backend/internal/weather"
 	"github.com/MuaazTasawar/watt/backend/migrations"
 )
 
@@ -82,6 +85,14 @@ func run() error {
 	}
 	telemetryHandler := telemetry.NewHandler(telemetryStore, hub)
 
+	forecastStore := forecast.NewStore(pool)
+	forecastSvc := forecast.NewService(homeStore, telemetryStore, weather.NewClient(cfg.OpenMeteoURL), forecastStore, logger)
+	forecastHandler := forecast.NewHandler(forecastSvc, forecastStore)
+
+	// --- Background jobs ---
+	jobs := scheduler.New(pool, logger)
+	jobs.Every(ctx, "forecasts", 15*time.Second, time.Hour, 10*time.Minute, forecastSvc.RunAll)
+
 	// --- HTTP ---
 	r := httpx.NewRouter(logger)
 
@@ -110,7 +121,7 @@ func run() error {
 		api.Group(func(p chi.Router) {
 			p.Use(auth.Require(tokens))
 			p.Get("/me", authHandler.Me)
-			p.Mount("/homes", homeHandler.Routes(telemetryHandler.Mount))
+			p.Mount("/homes", homeHandler.Routes(telemetryHandler.Mount, forecastHandler.Mount))
 		})
 	})
 
