@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/MuaazTasawar/watt/backend/internal/home"
+	"github.com/MuaazTasawar/watt/backend/internal/optimizer"
+	"github.com/MuaazTasawar/watt/backend/internal/telemetry"
 )
 
 // DaySavings is the money picture for one local day (or the total).
@@ -42,38 +44,38 @@ func (s *Service) Savings(ctx context.Context, h *home.Home, days int) (*Savings
 	today := time.Date(now.In(loc).Year(), now.In(loc).Month(), now.In(loc).Day(), 0, 0, 0, 0, loc)
 	from := today.AddDate(0, 0, -(days - 1))
 
-	pts, err := s.telemetry.Range(ctx, h.ID, from, now, time.Hour)
+	energy, err := s.telemetry.HourlyEnergy(ctx, h.ID, from, now)
 	if err != nil {
 		return nil, err
 	}
+	r := summarize(energy, settings.Tariff, loc)
+	r.Days = days
+	return r, nil
+}
+
+// summarize prices measured hourly energy and groups it by local day.
+func summarize(energy []telemetry.HourEnergy, tariff optimizer.Tariff, loc *time.Location) *SavingsReport {
 	byDay := map[string]*DaySavings{}
-	for _, p := range pts {
-		hours := math.Min(1, now.Sub(p.TS).Hours()) // the current hour is partial
-		if hours <= 0 {
-			continue
-		}
-		local := p.TS.In(loc)
+	for _, e := range energy {
+		local := e.Start.In(loc)
 		key := local.Format("2006-01-02")
 		d, ok := byDay[key]
 		if !ok {
 			d = &DaySavings{Date: key}
 			byDay[key] = d
 		}
-		price := settings.ImportPrice(local)
-		load := p.LoadW / 1000 * hours
-		imp := math.Max(p.GridW, 0) / 1000 * hours
-		exp := math.Max(-p.GridW, 0) / 1000 * hours
-		d.LoadKWh += load
-		d.PVKWh += p.PVW / 1000 * hours
-		d.ImportKWh += imp
-		d.ExportKWh += exp
-		d.CostWithoutSystem += load * price
-		d.ActualCost += imp*price - exp*settings.Export
+		price := tariff.ImportPrice(local)
+		d.LoadKWh += e.LoadKWh
+		d.PVKWh += e.PVKWh
+		d.ImportKWh += e.ImportKWh
+		d.ExportKWh += e.ExportKWh
+		d.CostWithoutSystem += e.LoadKWh * price
+		d.ActualCost += e.ImportKWh*price - e.ExportKWh*tariff.Export
 	}
 
 	r := &SavingsReport{
-		Days: days, Currency: Currency, Total: DaySavings{Date: "total"}, Daily: []DaySavings{},
-		Method: "Hourly averages from inverter telemetry priced with your tariff. Baseline: all household load bought from the grid.",
+		Currency: Currency, Total: DaySavings{Date: "total"}, Daily: []DaySavings{},
+		Method: "Measured energy priced with your tariff; periods without readings are left out. Baseline: all household load bought from the grid.",
 	}
 	for _, d := range byDay {
 		d.Saved = d.CostWithoutSystem - d.ActualCost
@@ -88,7 +90,7 @@ func (s *Service) Savings(ctx context.Context, h *home.Home, days int) (*Savings
 	}
 	sort.Slice(r.Daily, func(i, j int) bool { return r.Daily[i].Date < r.Daily[j].Date })
 	r.Total = roundDay(r.Total)
-	return r, nil
+	return r
 }
 
 func roundDay(d DaySavings) DaySavings {

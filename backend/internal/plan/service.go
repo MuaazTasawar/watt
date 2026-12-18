@@ -47,7 +47,7 @@ type (
 	}
 	TelemetrySource interface {
 		Latest(ctx context.Context, homeID string) (*telemetry.Sample, error)
-		Range(ctx context.Context, homeID string, from, to time.Time, bucket time.Duration) ([]telemetry.Point, error)
+		HourlyEnergy(ctx context.Context, homeID string, from, to time.Time) ([]telemetry.HourEnergy, error)
 	}
 )
 

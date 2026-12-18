@@ -149,6 +149,38 @@ func (s *Store) Range(ctx context.Context, homeID string, from, to time.Time, bu
 	return out, rows.Err()
 }
 
+// HourlyEnergy returns measured energy per hour in [from, to), integrated per
+// minute like Energy: minutes without readings count as zero, so an hour with
+// a few minutes of data is never billed as a full hour. Import and export are
+// summed separately and don't cancel out within an hour.
+func (s *Store) HourlyEnergy(ctx context.Context, homeID string, from, to time.Time) ([]HourEnergy, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH m AS (
+			SELECT time_bucket('1 minute', ts) AS b,
+				avg(pv_w) AS pv, avg(load_w) AS load,
+				avg(GREATEST(grid_w, 0)) AS imp, avg(GREATEST(-grid_w, 0)) AS exp
+			FROM telemetry
+			WHERE home_id = $1 AND ts >= $2 AND ts < $3
+			GROUP BY b
+		)
+		SELECT time_bucket('1 hour', b) AS h,
+			sum(pv) / 60000, sum(load) / 60000, sum(imp) / 60000, sum(exp) / 60000
+		FROM m GROUP BY h ORDER BY h`, homeID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []HourEnergy
+	for rows.Next() {
+		var h HourEnergy
+		if err := rows.Scan(&h.Start, &h.PVKWh, &h.LoadKWh, &h.ImportKWh, &h.ExportKWh); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
 // Energy integrates power over [from, to). Each minute's average power is
 // treated as constant for that minute, which tolerates gaps and uneven
 // sampling intervals better than summing raw samples.

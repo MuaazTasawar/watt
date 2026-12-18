@@ -16,6 +16,8 @@ class Home {
     required this.batteryMaxDischargeKw,
     required this.batteryMinSoc,
     required this.inverterMaxKw,
+    this.batteryRoundTripEff = 0.9,
+    this.registerMap = 'generic_hybrid',
   });
 
   final String id;
@@ -31,6 +33,8 @@ class Home {
   final double batteryMaxDischargeKw;
   final double batteryMinSoc;
   final double inverterMaxKw;
+  final double batteryRoundTripEff;
+  final String registerMap;
 
   bool get hasBattery => batteryKwh > 0;
 
@@ -48,10 +52,12 @@ class Home {
     batteryMaxDischargeKw: _d(json['battery_max_discharge_kw']),
     batteryMinSoc: _d(json['battery_min_soc']),
     inverterMaxKw: _d(json['inverter_max_kw']),
+    batteryRoundTripEff: _d(json['battery_round_trip_eff']),
+    registerMap: json['register_map'] as String,
   );
 }
 
-/// What the user enters when adding a home.
+/// What the user enters when adding or editing a home.
 class HomeSpec {
   const HomeSpec({
     required this.name,
@@ -65,6 +71,9 @@ class HomeSpec {
     this.batteryKwh = 0,
     this.batteryMaxChargeKw = 0,
     this.batteryMaxDischargeKw = 0,
+    this.batteryMinSoc,
+    this.batteryRoundTripEff,
+    this.registerMap,
   });
 
   final String name;
@@ -79,6 +88,12 @@ class HomeSpec {
   final double batteryMaxChargeKw;
   final double batteryMaxDischargeKw;
 
+  /// Null means the server's default. An edit replaces the whole spec, so it
+  /// must send these three or they would silently be reset.
+  final double? batteryMinSoc;
+  final double? batteryRoundTripEff;
+  final String? registerMap;
+
   Map<String, dynamic> toJson() => {
     'name': name,
     'lat': lat,
@@ -91,6 +106,9 @@ class HomeSpec {
     'battery_kwh': batteryKwh,
     'battery_max_charge_kw': batteryMaxChargeKw,
     'battery_max_discharge_kw': batteryMaxDischargeKw,
+    'battery_min_soc': ?batteryMinSoc,
+    'battery_round_trip_eff': ?batteryRoundTripEff,
+    'register_map': ?registerMap,
   };
 }
 

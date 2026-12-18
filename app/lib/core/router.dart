@@ -6,10 +6,15 @@ import '../features/auth/login_screen.dart';
 import '../features/auth/register_screen.dart';
 import '../features/auth/splash_screen.dart';
 import '../features/dashboard/dashboard_screen.dart';
+import '../features/forecast/forecast_screen.dart';
 import '../features/onboarding/home_setup_screen.dart';
+import '../features/outage/outage_screen.dart';
+import '../features/plan/plan_screen.dart';
+import '../features/settings/settings_screen.dart';
 import '../models/home.dart';
 import '../models/user.dart';
 import '../providers/providers.dart';
+import '../widgets/shell_scaffold.dart';
 
 class Routes {
   const Routes._();
@@ -18,6 +23,11 @@ class Routes {
   static const register = '/register';
   static const setup = '/setup';
   static const dashboard = '/';
+  static const plan = '/plan';
+  static const forecast = '/forecast';
+  static const outages = '/outages';
+  static const settings = '/settings';
+  static const editHome = '/edit-home';
 }
 
 /// Decides where the user belongs. Returns null to stay put.
@@ -66,8 +76,24 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(path: Routes.register, builder: (_, _) => const RegisterScreen()),
       GoRoute(path: Routes.setup, builder: (_, _) => const HomeSetupScreen()),
       GoRoute(
-        path: Routes.dashboard,
-        builder: (_, _) => const DashboardScreen(),
+        path: Routes.editHome,
+        builder: (_, _) =>
+            HomeSetupScreen(editing: ref.read(currentHomeProvider)),
+      ),
+      StatefulShellRoute.indexedStack(
+        builder: (_, _, shell) => ShellScaffold(shell: shell),
+        branches: [
+          for (final (path, screen) in const [
+            (Routes.dashboard, DashboardScreen()),
+            (Routes.plan, PlanScreen()),
+            (Routes.forecast, ForecastScreen()),
+            (Routes.outages, OutageScreen()),
+            (Routes.settings, SettingsScreen()),
+          ])
+            StatefulShellBranch(
+              routes: [GoRoute(path: path, builder: (_, _) => screen)],
+            ),
+        ],
       ),
     ],
   );

@@ -97,6 +97,15 @@ type Point struct {
 	SampleCount int       `json:"sample_count"`
 }
 
+// HourEnergy is the energy measured within one clock hour, in kWh.
+type HourEnergy struct {
+	Start     time.Time
+	PVKWh     float64
+	LoadKWh   float64
+	ImportKWh float64
+	ExportKWh float64
+}
+
 // Energy totals over a period, in kWh.
 type Energy struct {
 	From                time.Time `json:"from"`

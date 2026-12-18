@@ -109,8 +109,9 @@ func LoadEdge() (Edge, error) {
 		PollInterval: r.duration("WATT_EDGE_POLL_INTERVAL", 5*time.Second),
 		MQTT:         r.mqtt(),
 	}
-	if cfg.PollInterval < time.Second {
-		r.errs = append(r.errs, errors.New("WATT_EDGE_POLL_INTERVAL must be >= 1s"))
+	// Energy totals are integrated per minute, so every minute needs a reading.
+	if cfg.PollInterval < time.Second || cfg.PollInterval > time.Minute {
+		r.errs = append(r.errs, errors.New("WATT_EDGE_POLL_INTERVAL must be between 1s and 1m"))
 	}
 	return cfg, r.err()
 }

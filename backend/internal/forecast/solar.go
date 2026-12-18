@@ -189,7 +189,7 @@ func FitCalibration(pairs []CalPair) Calibration {
 	if sumA >= 20 { // only warn with enough evidence (~4 sunny days for 5 kWp)
 		switch {
 		case c.Global >= 1.25:
-			c.Warning = "Panels produce far more than expected: check the panel capacity (pv_kwp), tilt and direction in your home settings."
+			c.Warning = "Panels produce far more than expected: check the panel capacity, tilt and direction in your home settings."
 		case c.Global <= 0.6:
 			c.Warning = "Panels produce far less than expected: possible shading, heavy dust, a faulty string, or wrong panel capacity in settings."
 		}

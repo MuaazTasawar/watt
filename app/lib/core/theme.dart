@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
 /// One fixed colour per energy source, used everywhere that source appears
-/// (flow diagram, charts, gauges) so colours carry meaning.
+/// (flow diagram, charts, gauges) so colours carry meaning. The four sources
+/// are checked for colour-blind separation and contrast on each theme's card
+/// colour; [outage] is a status colour and always comes with an icon or text.
 @immutable
 class EnergyColors extends ThemeExtension<EnergyColors> {
   const EnergyColors({
@@ -21,16 +23,16 @@ class EnergyColors extends ThemeExtension<EnergyColors> {
   static const light = EnergyColors(
     solar: Color(0xFFC98500),
     battery: Color(0xFF12805C),
-    grid: Color(0xFF3B5BDB),
-    load: Color(0xFF5C6B66),
+    grid: Color(0xFF3B6FDB),
+    load: Color(0xFF7A4FC9),
     outage: Color(0xFFC2362B),
   );
 
   static const dark = EnergyColors(
-    solar: Color(0xFFFFC23D),
-    battery: Color(0xFF41C796),
-    grid: Color(0xFF8AA2FF),
-    load: Color(0xFFA9B8B2),
+    solar: Color(0xFFC98500),
+    battery: Color(0xFF199E70),
+    grid: Color(0xFF3987E5),
+    load: Color(0xFF9085E9),
     outage: Color(0xFFFF7A6E),
   );
 
