@@ -22,6 +22,7 @@ import (
 	"github.com/MuaazTasawar/watt/backend/internal/home"
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
 	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
+	"github.com/MuaazTasawar/watt/backend/internal/outage"
 	"github.com/MuaazTasawar/watt/backend/internal/scheduler"
 	"github.com/MuaazTasawar/watt/backend/internal/telemetry"
 	"github.com/MuaazTasawar/watt/backend/internal/weather"
@@ -80,6 +81,15 @@ func run() error {
 	telemetryStore := telemetry.NewStore(pool)
 	hub := telemetry.NewHub()
 	ingestor := telemetry.NewIngestor(telemetryStore, homeStore, hub, logger)
+
+	outageStore := outage.NewStore(pool)
+	detector := outage.NewDetector(outageStore, logger)
+	if err := detector.Restore(ctx); err != nil {
+		return err
+	}
+	ingestor.OnSamples(detector.Observe)
+	outageHandler := outage.NewHandler(outage.NewService(outageStore, detector), outageStore)
+
 	if err := ingestor.Start(ctx, mq, 4); err != nil {
 		return err
 	}
@@ -121,7 +131,7 @@ func run() error {
 		api.Group(func(p chi.Router) {
 			p.Use(auth.Require(tokens))
 			p.Get("/me", authHandler.Me)
-			p.Mount("/homes", homeHandler.Routes(telemetryHandler.Mount, forecastHandler.Mount))
+			p.Mount("/homes", homeHandler.Routes(telemetryHandler.Mount, forecastHandler.Mount, outageHandler.Mount))
 		})
 	})
 
