@@ -1,3 +1,6 @@
+# docker compose up -d --build                    database, broker and API
+# docker compose --profile demo up -d --build     + simulated inverter and edge agent
+# docker compose up -d db mqtt                    only what `go run` needs
 name: watt
 
 services:
@@ -9,20 +12,78 @@ services:
       POSTGRES_PASSWORD: watt
       POSTGRES_DB: watt
     ports:
-      - "5433:5432"
+      # This computer only: the password is a development default.
+      - "127.0.0.1:5433:5432"
     volumes:
       - ./.data/postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U watt -d watt"]
+      # Over TCP on purpose: the first boot runs a temporary server that only
+      # answers on a socket, and would look healthy too early.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U watt -d watt"]
       interval: 5s
       timeout: 3s
+      start_period: 120s
       retries: 20
 
   mqtt:
     image: eclipse-mosquitto:2.0.20
     restart: unless-stopped
     ports:
-      - "1883:1883"
+      # This computer only, because the development broker has no passwords.
+      # Set WATT_MQTT_BIND=0.0.0.0 to let a Raspberry Pi on your network connect.
+      - "${WATT_MQTT_BIND:-127.0.0.1}:1883:1883"
     volumes:
       - ./deploy/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - ./.data/mosquitto:/mosquitto/data
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: ../deploy/backend.Dockerfile
+    image: watt-api
+    restart: unless-stopped
+    stop_grace_period: 20s
+    env_file: .env
+    environment:
+      # Addresses inside the compose network replace the localhost ones.
+      WATT_HTTP_ADDR: ":8080"
+      WATT_DATABASE_URL: postgres://watt:watt@db:5432/watt?sslmode=disable
+      WATT_MQTT_URL: tcp://mqtt:1883
+      # Container hostnames change; a fixed ID keeps the broker's queue for us.
+      WATT_MQTT_CLIENT_ID: watt-api
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      mqtt:
+        condition: service_started
+
+  simulator:
+    profiles: [demo]
+    build:
+      context: ./backend
+      dockerfile: ../deploy/edge.Dockerfile
+      target: simulator
+    image: watt-simulator
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      WATT_SIM_LISTEN: tcp://0.0.0.0:5020
+
+  edge:
+    profiles: [demo]
+    build:
+      context: ./backend
+      dockerfile: ../deploy/edge.Dockerfile
+      target: edge
+    image: watt-edge
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Create a home in the app, then put its two lines in .env.
+      WATT_EDGE_HOME_ID: ${WATT_EDGE_HOME_ID:-}
+      WATT_EDGE_DEVICE_SECRET: ${WATT_EDGE_DEVICE_SECRET:-}
+      WATT_EDGE_MODBUS_URL: tcp://simulator:5020
+      WATT_MQTT_URL: tcp://mqtt:1883
+    depends_on: [mqtt, simulator]
