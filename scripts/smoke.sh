@@ -36,8 +36,11 @@ cleanup() {
 		say "last log lines"
 		dc logs --tail 25 api mqtt edge caddy backup 2>&1 | cut -c1-260 || true
 	fi
+	# On Linux the backups belong to root, so only a container can delete them.
+	dc run --rm --no-deps -T --entrypoint sh backup -c 'rm -rf /backups/*' >/dev/null 2>&1 || true
 	dc down --volumes --remove-orphans --timeout 5 >/dev/null 2>&1 || true
-	cd / && rm -rf "$work"
+	# Leftover files must not turn a passing test into a failing one.
+	cd / && rm -rf "$work" || echo "could not delete all of $work" >&2
 }
 trap cleanup EXIT
 
