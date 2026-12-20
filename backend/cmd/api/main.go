@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -21,10 +22,12 @@ import (
 	"github.com/MuaazTasawar/watt/backend/internal/forecast"
 	"github.com/MuaazTasawar/watt/backend/internal/home"
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
+	"github.com/MuaazTasawar/watt/backend/internal/metrics"
 	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
 	"github.com/MuaazTasawar/watt/backend/internal/outage"
 	"github.com/MuaazTasawar/watt/backend/internal/plan"
 	"github.com/MuaazTasawar/watt/backend/internal/scheduler"
+	"github.com/MuaazTasawar/watt/backend/internal/secretbox"
 	"github.com/MuaazTasawar/watt/backend/internal/telemetry"
 	"github.com/MuaazTasawar/watt/backend/internal/weather"
 	"github.com/MuaazTasawar/watt/backend/migrations"
@@ -76,7 +79,16 @@ func run() error {
 	// --- Domain services ---
 	tokens := auth.NewTokens(cfg.JWTSecret, cfg.JWTTTL)
 	authHandler := auth.NewHandler(auth.NewStore(pool), tokens)
-	homeStore := home.NewStore(pool)
+	box, err := secretbox.New(cfg.SecretsKey)
+	if err != nil {
+		return err
+	}
+	homeStore := home.NewStore(pool, box)
+	if n, err := homeStore.SealPlaintextSecrets(ctx); err != nil {
+		return fmt.Errorf("encrypt stored device secrets: %w", err)
+	} else if n > 0 {
+		logger.Info("encrypted device secrets that were stored in plain text", "count", n)
+	}
 	homeHandler := home.NewHandler(homeStore)
 
 	telemetryStore := telemetry.NewStore(pool)
@@ -113,8 +125,20 @@ func run() error {
 	jobs.Every(ctx, "forecasts", 15*time.Second, time.Hour, 10*time.Minute, forecastSvc.RunAll)
 	jobs.Every(ctx, "autopilot", 30*time.Second, plan.AutopilotPeriod(), 10*time.Minute, planSvc.RunAutopilot)
 
+	// --- Metrics: a separate listener, so they are never public by accident ---
+	metrics.RegisterDependencies(pool, mq.Connected, ingestor.Queued)
+	if cfg.MetricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", metrics.Handler())
+		go func() {
+			if err := httpx.Serve(ctx, cfg.MetricsAddr, mux, logger.With("listener", "metrics")); err != nil {
+				logger.Error("metrics listener stopped", "err", err)
+			}
+		}()
+	}
+
 	// --- HTTP ---
-	r := httpx.NewRouter(logger)
+	r := httpx.NewRouter(logger, cfg.TrustProxy)
 
 	// Liveness: the process is up.
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {

@@ -23,8 +23,9 @@ app/ios/Pods/
 app/ios/.symlinks/
 app/**/GeneratedPluginRegistrant.*
 
-# --- Docker volumes ---
+# --- Docker volumes and backups ---
 .data/
+backups/
 
 # --- IDE / OS ---
 .idea/

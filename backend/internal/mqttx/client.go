@@ -16,6 +16,10 @@ import (
 // Handler receives messages for a subscription.
 type Handler func(topic string, payload []byte)
 
+// AckHandler also receives ack, to call once the message is safely dealt with.
+// The broker redelivers messages that were never acknowledged.
+type AckHandler func(topic string, payload []byte, ack func())
+
 // Will is an optional last-will message the broker publishes if the client
 // disappears without a clean disconnect.
 type Will struct {
@@ -48,7 +52,7 @@ type Client struct {
 
 type subscription struct {
 	qos     byte
-	handler Handler
+	handler AckHandler
 }
 
 // Connect dials the broker, retrying until ctx is cancelled.
@@ -68,7 +72,8 @@ func Connect(ctx context.Context, cfg config.MQTT, opts Options, logger *slog.Lo
 		SetConnectRetry(true).
 		SetConnectRetryInterval(2 * time.Second).
 		SetMaxReconnectInterval(30 * time.Second).
-		SetOrderMatters(false)
+		SetOrderMatters(false).
+		SetAutoAckDisabled(true) // acknowledged after handling, see Subscribe
 	if opts.Will != nil {
 		po.SetBinaryWill(opts.Will.Topic, opts.Will.Payload, 1, opts.Will.Retained)
 	}
@@ -98,7 +103,17 @@ func Connect(ctx context.Context, cfg config.MQTT, opts Options, logger *slog.Lo
 }
 
 // Subscribe registers a handler; it is re-applied automatically on reconnect.
+// Messages are acknowledged when the handler returns.
 func (cl *Client) Subscribe(topic string, qos byte, h Handler) error {
+	return cl.SubscribeManualAck(topic, qos, func(topic string, payload []byte, ack func()) {
+		h(topic, payload)
+		ack()
+	})
+}
+
+// SubscribeManualAck is Subscribe for handlers that acknowledge themselves,
+// possibly later and from another goroutine.
+func (cl *Client) SubscribeManualAck(topic string, qos byte, h AckHandler) error {
 	cl.mu.Lock()
 	cl.subs[topic] = subscription{qos: qos, handler: h}
 	cl.mu.Unlock()
@@ -108,9 +123,9 @@ func (cl *Client) Subscribe(topic string, qos byte, h Handler) error {
 	return cl.subscribe(topic, qos, h)
 }
 
-func (cl *Client) subscribe(topic string, qos byte, h Handler) error {
+func (cl *Client) subscribe(topic string, qos byte, h AckHandler) error {
 	tok := cl.c.Subscribe(topic, qos, func(_ paho.Client, m paho.Message) {
-		h(m.Topic(), m.Payload())
+		h(m.Topic(), m.Payload(), m.Ack)
 	})
 	if !tok.WaitTimeout(10 * time.Second) {
 		return fmt.Errorf("subscribe %s: timeout", topic)

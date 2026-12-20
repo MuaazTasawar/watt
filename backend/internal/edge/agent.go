@@ -23,15 +23,11 @@ import (
 )
 
 // Version is reported to the cloud in every batch and status message.
-const Version = "0.6.0"
+const Version = "1.0.0"
 
 // maxBuffer holds ~24h of readings at a 5s poll interval, so a home that loses
 // internet during a long outage still uploads its full history afterwards.
 const maxBuffer = 17_280
-
-// maxBatchesPerFlush bounds how long one flush can block the poll loop while
-// draining a large backlog.
-const maxBatchesPerFlush = 20
 
 // Agent is the edge process.
 type Agent struct {
@@ -44,8 +40,8 @@ type Agent struct {
 	mq  atomic.Pointer[mqttx.Client]
 	seq atomic.Uint64
 
-	mu  sync.Mutex
-	buf []telemetry.Sample
+	buf    *buffer
+	upload *uploader
 
 	// Control state (guarded by ctrlMu).
 	ctrlMu          sync.Mutex
@@ -73,6 +69,7 @@ func New(cfg config.Edge, logger *slog.Logger) (*Agent, error) {
 		rmap:   rmap,
 		reader: modbus.NewReader(cfg.ModbusURL, rmap),
 		logger: logger.With("home_id", cfg.HomeID),
+		buf:    &buffer{max: maxBuffer},
 		recent: newRecentIDs(256),
 		// After a reboot we can't know what the last command was or whether
 		// it is still valid, so start from the safe default.
@@ -81,6 +78,10 @@ func New(cfg config.Edge, logger *slog.Logger) (*Agent, error) {
 	// Sequence numbers start at the boot time so they keep increasing across
 	// restarts without persisting state.
 	a.seq.Store(uint64(time.Now().UnixMilli()))
+	a.upload = newUploader(a.buf, a.logger)
+	a.upload.nextSeq = func() uint64 { return a.seq.Add(1) }
+	a.upload.connected = func() bool { mq := a.mq.Load(); return mq != nil && mq.Connected() }
+	a.upload.send = a.sendBatch
 	return a, nil
 }
 
@@ -92,12 +93,21 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	go a.connect(ctx)
 
+	// Uploading has its own goroutine: a hanging connection must never delay
+	// the next reading or the watchdog below.
+	uploaderDone := make(chan struct{})
+	go func() {
+		defer close(uploaderDone)
+		a.upload.run(ctx)
+	}()
+
 	poll := time.NewTicker(a.cfg.PollInterval)
 	defer poll.Stop()
 	var lastReadErr time.Time
 	for {
 		select {
 		case <-ctx.Done():
+			<-uploaderDone
 			a.shutdown()
 			return nil
 		case <-poll.C:
@@ -110,8 +120,10 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			a.push(s)
-			a.flush(ctx)
+			if dropped := a.buf.push(s); dropped > 0 {
+				a.logger.Warn("offline buffer full, dropping oldest readings", "dropped", dropped)
+			}
+			signal(a.upload.newReading)
 		}
 	}
 }
@@ -125,9 +137,14 @@ func (a *Agent) connect(ctx context.Context) {
 		return
 	}
 	mq, err := mqttx.Connect(ctx, a.cfg.MQTT, mqttx.Options{
-		ClientID:  "watt-edge-" + a.cfg.HomeID,
-		Will:      &mqttx.Will{Topic: mqttx.StatusTopic(a.cfg.HomeID), Payload: will, Retained: true},
-		OnConnect: func() { a.announce(ctx, true) },
+		// The production broker only lets a client use the topics of the home
+		// named by its client ID (deploy/mosquitto/acl).
+		ClientID: a.cfg.HomeID,
+		Will:     &mqttx.Will{Topic: mqttx.StatusTopic(a.cfg.HomeID), Payload: will, Retained: true},
+		OnConnect: func() {
+			a.announce(ctx, true)
+			signal(a.upload.reconnected)
+		},
 	}, a.logger)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -140,6 +157,11 @@ func (a *Agent) connect(ctx context.Context) {
 		a.onCommand(ctx, payload)
 	}); err != nil {
 		a.logger.Error("subscribe to commands failed", "err", err)
+	}
+	if err := mq.Subscribe(mqttx.ReceiptTopic(a.cfg.HomeID), 0, func(_ string, payload []byte) {
+		a.onReceipt(payload)
+	}); err != nil {
+		a.logger.Error("subscribe to receipts failed", "err", err)
 	}
 }
 
@@ -291,62 +313,41 @@ func (a *Agent) readSample() (telemetry.Sample, error) {
 	return s, nil
 }
 
-func (a *Agent) push(s telemetry.Sample) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.buf = append(a.buf, s)
-	if over := len(a.buf) - maxBuffer; over > 0 {
-		a.buf = a.buf[over:] // drop the oldest
-		a.logger.Warn("offline buffer full, dropping oldest readings", "dropped", over)
+// sendBatch publishes one signed batch and waits for the broker to take it.
+func (a *Agent) sendBatch(ctx context.Context, seq uint64, batch []telemetry.Sample) error {
+	mq := a.mq.Load()
+	if mq == nil {
+		return mqttx.ErrNotConnected
 	}
+	payload, err := mqttx.Seal(a.secret, telemetry.Batch{
+		HomeID:       a.cfg.HomeID,
+		Seq:          seq,
+		SentAt:       time.Now().UTC(),
+		AgentVersion: Version,
+		Samples:      batch,
+	})
+	if err != nil {
+		return err
+	}
+	return mq.Publish(ctx, mqttx.TelemetryTopic(a.cfg.HomeID), 1, false, payload)
 }
 
-// flush publishes buffered samples in batches. A batch is removed from the
-// buffer only after the broker acknowledges it (QoS 1), so nothing is lost
-// if the connection drops mid-flush.
-func (a *Agent) flush(ctx context.Context) {
-	mq := a.mq.Load()
-	if mq == nil || !mq.Connected() {
+// onReceipt handles the API's confirmation that a batch is stored. It is
+// signed, because acting on a forged one would delete unsent readings.
+func (a *Agent) onReceipt(payload []byte) {
+	body, err := mqttx.Open(a.secret, payload)
+	if err != nil {
+		a.logger.Warn("ignored a receipt", "err", err)
 		return
 	}
-	for i := 0; i < maxBatchesPerFlush; i++ {
-		a.mu.Lock()
-		n := min(len(a.buf), telemetry.MaxBatchSamples)
-		batch := append([]telemetry.Sample(nil), a.buf[:n]...)
-		a.mu.Unlock()
-		if n == 0 {
-			return
-		}
-
-		payload, err := mqttx.Seal(a.secret, telemetry.Batch{
-			HomeID:       a.cfg.HomeID,
-			Seq:          a.seq.Add(1),
-			SentAt:       time.Now().UTC(),
-			AgentVersion: Version,
-			Samples:      batch,
-		})
-		if err != nil {
-			a.logger.Error("seal batch", "err", err)
-			return
-		}
-		if err := mq.Publish(ctx, mqttx.TelemetryTopic(a.cfg.HomeID), 1, false, payload); err != nil {
-			a.logger.Warn("publish failed; will retry", "err", err, "buffered", a.buffered())
-			return
-		}
-
-		a.mu.Lock()
-		a.buf = a.buf[n:]
-		a.mu.Unlock()
-		if n > 1 {
-			a.logger.Info("uploaded backlog batch", "samples", n, "remaining", a.buffered())
-		}
+	var r mqttx.Receipt
+	if err := json.Unmarshal(body, &r); err != nil || r.HomeID != a.cfg.HomeID {
+		return
 	}
-}
-
-func (a *Agent) buffered() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.buf)
+	select {
+	case a.upload.receipts <- r.Seq:
+	default: // the batch will be sent again
+	}
 }
 
 // shutdown announces "offline" and disconnects cleanly.
@@ -357,8 +358,10 @@ func (a *Agent) shutdown() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	a.flush(ctx)
+	if batch, _ := a.buf.peek(telemetry.MaxBatchSamples); len(batch) > 0 {
+		_ = a.sendBatch(ctx, a.seq.Add(1), batch) // last chance before the buffer is gone
+	}
 	a.announce(ctx, false)
 	mq.Close()
-	a.logger.Info("edge agent stopped", "unsent", a.buffered())
+	a.logger.Info("edge agent stopped", "unsent", a.buf.len())
 }

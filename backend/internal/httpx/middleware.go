@@ -3,10 +3,16 @@ package httpx
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/MuaazTasawar/watt/backend/internal/metrics"
 )
 
 type loggerKey struct{}
@@ -43,6 +49,8 @@ func RequestLogger(base *slog.Logger) func(http.Handler) http.Handler {
 			if status >= 500 {
 				level = slog.LevelError
 			}
+			metrics.ObserveHTTP(methodOf(r), routeOf(r), strconv.Itoa(status), time.Since(start),
+				strings.EqualFold(r.Header.Get("Upgrade"), "websocket"))
 			reqLogger.Log(r.Context(), level, "http request",
 				"method", r.Method,
 				"path", r.URL.Path,
@@ -53,6 +61,49 @@ func RequestLogger(base *slog.Logger) func(http.Handler) http.Handler {
 			)
 		})
 	}
+}
+
+// methodOf keeps invented methods out of the metric labels.
+func methodOf(r *http.Request) string {
+	switch r.Method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodHead, http.MethodOptions:
+		return r.Method
+	}
+	return "OTHER"
+}
+
+// routeOf returns the matched pattern ("/api/v1/homes/{homeID}/plan"), so the
+// metrics don't get a separate series for every ID or made-up path.
+func routeOf(r *http.Request) string {
+	rc := chi.RouteContext(r.Context())
+	if rc == nil {
+		return "unmatched"
+	}
+	route := rc.RoutePattern()
+	if route == "" || strings.HasSuffix(route, "*") {
+		return "unmatched"
+	}
+	return route
+}
+
+// ClientIP sets RemoteAddr to the address the reverse proxy saw: the *last*
+// X-Forwarded-For entry. Earlier entries are whatever the client sent, so
+// using them would let anyone dodge per-address rate limits. Without a proxy
+// in front, the whole header is client-controlled and must be ignored.
+func ClientIP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+			last := values[len(values)-1]
+			if i := strings.LastIndexByte(last, ','); i >= 0 {
+				last = last[i+1:]
+			}
+			if ip := net.ParseIP(strings.TrimSpace(last)); ip != nil {
+				r.RemoteAddr = net.JoinHostPort(ip.String(), "0")
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // CORS allows browser clients (Flutter web) to call the API. Auth uses bearer

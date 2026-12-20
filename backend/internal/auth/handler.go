@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -249,6 +250,12 @@ func (l *ipLimiter) middleware(next http.Handler) http.Handler {
 		ip, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil {
 			ip = r.RemoteAddr
+		}
+		// An IPv6 subscriber gets a whole /64, so count that as one client.
+		if a, err := netip.ParseAddr(ip); err == nil && a.Is6() && !a.Is4In6() {
+			if p, err := a.Prefix(64); err == nil {
+				ip = p.String()
+			}
 		}
 		if !l.allow(ip) {
 			w.Header().Set("Retry-After", "3")

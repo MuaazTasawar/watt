@@ -1,13 +1,10 @@
 package outage
 
 import (
-	"context"
 	"math/rand/v2"
-	"os"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/MuaazTasawar/watt/backend/internal/testdb"
 )
 
 // TestSQLGeohashMatchesGo checks that the geohash_encode() SQL function from
@@ -15,19 +12,10 @@ import (
 // by the SQL version while neighbours are computed in Go, so any mismatch
 // would silently put homes in the wrong area.
 //
-// Runs only when WATT_TEST_DATABASE_URL points at a migrated database.
+// Runs only when WATT_TEST_DATABASE_URL points at a database.
 func TestSQLGeohashMatchesGo(t *testing.T) {
-	url := os.Getenv("WATT_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set WATT_TEST_DATABASE_URL to run database tests")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(ctx)
+	conn := testdb.Pool(t)
+	ctx := t.Context()
 
 	rng := rand.New(rand.NewPCG(7, 8))
 	points := [][2]float64{{31.5204, 74.3587}, {0, 0}, {-90, -180}, {90, 180}, {24.8607, 67.0011}}

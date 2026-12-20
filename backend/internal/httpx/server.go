@@ -13,10 +13,13 @@ import (
 
 // NewRouter returns a chi router with the standard middleware stack.
 // No global timeout middleware is used because WebSocket routes are long-lived.
-func NewRouter(logger *slog.Logger) chi.Router {
+// trustProxy must be true only behind a reverse proxy (see ClientIP).
+func NewRouter(logger *slog.Logger, trustProxy bool) chi.Router {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	if trustProxy {
+		r.Use(ClientIP)
+	}
 	r.Use(RequestLogger(logger))
 	r.Use(middleware.Recoverer)
 	r.Use(CORS)

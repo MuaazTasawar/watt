@@ -5,6 +5,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +24,9 @@ type API struct {
 	DatabaseURL  string
 	JWTSecret    []byte
 	JWTTTL       time.Duration
+	SecretsKey   []byte // AES-256 key for device secrets at rest
+	MetricsAddr  string // empty disables the metrics listener
+	TrustProxy   bool   // take the client address from X-Forwarded-For
 	MQTT         MQTT
 	OpenMeteoURL string
 }
@@ -88,6 +92,9 @@ func LoadAPI() (API, error) {
 		DatabaseURL:  r.required("WATT_DATABASE_URL"),
 		JWTSecret:    []byte(r.required("WATT_JWT_SECRET")),
 		JWTTTL:       r.duration("WATT_JWT_TTL", 15*time.Minute),
+		SecretsKey:   r.key("WATT_SECRETS_KEY"),
+		MetricsAddr:  r.str("WATT_METRICS_ADDR", ""),
+		TrustProxy:   r.boolean("WATT_TRUST_PROXY", false),
 		MQTT:         r.mqtt(),
 		OpenMeteoURL: r.str("WATT_OPENMETEO_URL", "https://api.open-meteo.com/v1/forecast"),
 	}
@@ -151,6 +158,33 @@ func (r *reader) required(key string) string {
 		r.errs = append(r.errs, fmt.Errorf("%s is required", key))
 	}
 	return v
+}
+
+// key reads a required 32-byte key written as 64 hex characters.
+func (r *reader) key(name string) []byte {
+	v := r.required(name)
+	if v == "" {
+		return nil
+	}
+	b, err := hex.DecodeString(v)
+	if err != nil || len(b) != 32 {
+		r.errs = append(r.errs, fmt.Errorf("%s must be 64 hexadecimal characters", name))
+		return nil
+	}
+	return b
+}
+
+func (r *reader) boolean(key string, def bool) bool {
+	v := r.str(key, "")
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		r.errs = append(r.errs, fmt.Errorf("%s must be true or false", key))
+		return def
+	}
+	return b
 }
 
 func (r *reader) duration(key string, def time.Duration) time.Duration {

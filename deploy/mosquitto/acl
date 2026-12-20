@@ -1,0 +1,17 @@
+# The API reads what devices send and writes commands and receipts.
+user watt-api
+topic read watt/v1/homes/+/telemetry
+topic read watt/v1/homes/+/status
+topic read watt/v1/homes/+/acks
+topic write watt/v1/homes/+/commands
+topic write watt/v1/homes/+/receipts
+topic write watt/health
+
+# A device may only use the topics of the home named by its client ID (%c).
+# All devices share one broker password, so this limits mistakes and snooping;
+# what stops a forged reading or command is the per-home signature.
+pattern write watt/v1/homes/%c/telemetry
+pattern write watt/v1/homes/%c/status
+pattern write watt/v1/homes/%c/acks
+pattern read watt/v1/homes/%c/commands
+pattern read watt/v1/homes/%c/receipts

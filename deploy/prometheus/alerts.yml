@@ -1,0 +1,73 @@
+groups:
+  - name: watt
+    rules:
+      - alert: WattApiDown
+        expr: up{job="watt-api"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: The API is not answering.
+          action: Check `docker compose ps` and the API's log. Devices keep buffering meanwhile.
+
+      - alert: WattBrokerDisconnected
+        expr: watt_mqtt_connected == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: The API has lost the MQTT broker, so no readings arrive and no commands leave.
+
+      - alert: WattReadingsNotStored
+        expr: increase(watt_ingest_messages_total{result="retried"}[5m]) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Readings can't be written to the database and are being retried.
+          action: Nothing is lost yet. Check the database before the broker's queue fills.
+
+      - alert: WattReadingsRejected
+        expr: increase(watt_ingest_messages_total{result="rejected"}[15m]) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: Many device messages are refused (bad signature or format).
+          action: A device may have an old key, or someone is sending forged messages. The log names the home.
+
+      - alert: WattReadingsStopped
+        expr: increase(watt_ingest_samples_total[15m]) == 0 and increase(watt_ingest_samples_total[1h] offset 15m) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: No device has sent a reading for 15 minutes, but some did before.
+
+      - alert: WattForecastsStale
+        expr: time() - watt_job_last_success_timestamp_seconds{job="forecasts"} > 3 * 3600
+        labels: { severity: warning }
+        annotations:
+          summary: Forecasts have not been refreshed for 3 hours (they run hourly).
+
+      - alert: WattAutopilotStale
+        expr: time() - watt_job_last_success_timestamp_seconds{job="autopilot"} > 45 * 60
+        labels: { severity: critical }
+        annotations:
+          summary: Autopilot has not run for 45 minutes (it runs every 15).
+          action: Inverters return to normal mode by themselves when their last command expires.
+
+      - alert: WattCommandsUnconfirmed
+        expr: increase(watt_commands_total{status=~"expired|failed"}[1h]) > 3
+        labels: { severity: warning }
+        annotations:
+          summary: Several inverter commands were never confirmed in the last hour.
+
+      - alert: WattServerErrors
+        expr: |
+          sum(rate(watt_http_requests_total{status=~"5.."}[10m]))
+            / sum(rate(watt_http_requests_total[10m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: More than 5% of requests fail with a server error.
+
+      - alert: WattDatabasePoolBusy
+        expr: watt_db_connections_in_use / watt_db_connections_max > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: The API is using almost all of its database connections.

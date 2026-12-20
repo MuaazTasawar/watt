@@ -34,7 +34,9 @@ func Require(tokens *Tokens) func(http.Handler) http.Handler {
 					return
 				}
 				raw = strings.TrimSpace(token)
-			} else {
+			} else if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				// URLs end up in logs and browser history, so a token there is
+				// accepted only where nothing else is possible.
 				raw = r.URL.Query().Get("access_token")
 			}
 			if raw == "" {

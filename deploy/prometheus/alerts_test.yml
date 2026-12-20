@@ -1,0 +1,61 @@
+# promtool test rules alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: healthy system stays quiet
+    interval: 1m
+    input_series:
+      - { series: 'up{job="watt-api"}', values: "1x120" }
+      - { series: watt_mqtt_connected, values: "1x120" }
+      - { series: 'watt_ingest_messages_total{kind="telemetry",result="retried"}', values: "0x120" }
+      - { series: 'watt_ingest_messages_total{kind="telemetry",result="rejected"}', values: "0x120" }
+      - { series: watt_ingest_samples_total, values: "0+12x120" }
+      - { series: 'watt_http_requests_total{status="200"}', values: "0+100x120" }
+      - { series: 'watt_http_requests_total{status="500"}', values: "0+1x120" }
+      - { series: 'watt_commands_total{status="expired"}', values: "0x120" }
+      - { series: watt_db_connections_in_use, values: "5x120" }
+      - { series: watt_db_connections_max, values: "20x120" }
+    promql_expr_test:
+      - { expr: 'count(ALERTS) or vector(0)', eval_time: 100m, exp_samples: [{ labels: "{}", value: 0 }] }
+
+  - name: each problem raises its alert
+    interval: 1m
+    input_series:
+      - { series: 'up{job="watt-api"}', values: "1x10 0x20" }
+      - { series: watt_mqtt_connected, values: "1x10 0x20" }
+      - { series: 'watt_ingest_messages_total{kind="telemetry",result="retried"}', values: "0x10 0+4x20" }
+      - { series: 'watt_ingest_messages_total{kind="telemetry",result="rejected"}', values: "0x10 0+5x20" }
+      - { series: 'watt_http_requests_total{status="200"}', values: "0+90x30" }
+      - { series: 'watt_http_requests_total{status="500"}', values: "0+10x30" }
+      - { series: 'watt_commands_total{status="expired"}', values: "0x10 0+1x20" }
+      - { series: watt_db_connections_in_use, values: "19x30" }
+      - { series: watt_db_connections_max, values: "20x30" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 25m
+        exp_samples:
+          - { labels: '{alertname="WattApiDown"}', value: 1 }
+          - { labels: '{alertname="WattBrokerDisconnected"}', value: 1 }
+          - { labels: '{alertname="WattCommandsUnconfirmed"}', value: 1 }
+          - { labels: '{alertname="WattDatabasePoolBusy"}', value: 1 }
+          - { labels: '{alertname="WattReadingsNotStored"}', value: 1 }
+          - { labels: '{alertname="WattReadingsRejected"}', value: 1 }
+          - { labels: '{alertname="WattServerErrors"}', value: 1 }
+
+  - name: readings stop, and jobs stop running
+    interval: 1m
+    input_series:
+      - { series: watt_ingest_samples_total, values: "0+12x60 720x180" }
+      - { series: 'watt_job_last_success_timestamp_seconds{job="forecasts"}', values: "0x240" }
+      - { series: 'watt_job_last_success_timestamp_seconds{job="autopilot"}', values: "0x240" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 90m
+        exp_samples:
+          - { labels: '{alertname="WattAutopilotStale"}', value: 1 }
+          - { labels: '{alertname="WattReadingsStopped"}', value: 1 }
+      - expr: ALERTS{alertname="WattForecastsStale", alertstate="firing"}
+        eval_time: 190m
+        exp_samples:
+          - { labels: 'ALERTS{alertname="WattForecastsStale", alertstate="firing", job="forecasts", severity="warning"}', value: 1 }

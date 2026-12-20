@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/MuaazTasawar/watt/backend/internal/home"
+	"github.com/MuaazTasawar/watt/backend/internal/metrics"
 	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
 )
 
@@ -22,15 +27,39 @@ type SecretSource interface {
 // Listener is notified after a batch of samples is stored (e.g. outage detection).
 type Listener func(ctx context.Context, homeID string, samples []Sample)
 
-// maxClockSkew bounds how far a batch's sent_at may be from server time.
-// Together with idempotent inserts, this neutralises replayed messages.
+// maxClockSkew is how far ahead of the server a batch may claim to be sent.
+// There is deliberately no tight limit on age: the broker queues batches while
+// the API is down, and they must still count when it returns. Replaying an old
+// batch changes nothing, because inserts are idempotent and neither live views
+// nor "last seen" move backwards.
 const maxClockSkew = 5 * time.Minute
+
+// liveWindow is how recent a reading must be to be pushed to live views, so
+// an uploading backlog doesn't play back as if it were happening now.
+const liveWindow = 2 * time.Minute
+
+// Retry delays for temporary failures such as a database restart.
+const (
+	firstRetry = 500 * time.Millisecond
+	maxRetry   = 10 * time.Second
+)
+
+// rejection marks a message that can never be stored, however often it is
+// retried (bad signature, malformed, unknown home).
+type rejection struct{ reason string }
+
+func (r rejection) Error() string { return r.reason }
+
+func reject(format string, args ...any) error {
+	return rejection{fmt.Sprintf(format, args...)}
+}
 
 const secretTTL = 5 * time.Minute
 
 type message struct {
 	topic   string
 	payload []byte
+	ack     func()
 }
 
 // Ingestor verifies, validates and stores telemetry arriving over MQTT.
@@ -40,7 +69,8 @@ type Ingestor struct {
 	hub     *Hub
 	logger  *slog.Logger
 
-	queue chan message
+	queue   chan message
+	publish func(ctx context.Context, topic string, payload []byte) error // sends receipts
 
 	mu        sync.Mutex
 	cache     map[string]cachedSecret
@@ -59,6 +89,7 @@ func NewIngestor(store *Store, secrets SecretSource, hub *Hub, logger *slog.Logg
 		hub:     hub,
 		logger:  logger.With("component", "ingest"),
 		queue:   make(chan message, 1024),
+		publish: func(context.Context, string, []byte) error { return nil }, // set by Start
 		cache:   map[string]cachedSecret{},
 	}
 }
@@ -70,20 +101,30 @@ func (in *Ingestor) OnSamples(l Listener) {
 	in.listeners = append(in.listeners, l)
 }
 
+// Queued is the number of messages waiting to be processed.
+func (in *Ingestor) Queued() int { return len(in.queue) }
+
 // Start subscribes to telemetry/status topics and runs `workers` processors
-// until ctx is cancelled. A full queue blocks the MQTT callback, which applies
-// backpressure to the broker instead of dropping QoS 1 messages.
+// until ctx is cancelled.
+//
+// A message is acknowledged only once it is stored (or can never be). The
+// broker keeps everything unacknowledged and delivers it again after a crash
+// or restart, and stops sending when too much is outstanding, so a database
+// outage slows ingestion down instead of losing readings.
 func (in *Ingestor) Start(ctx context.Context, mq *mqttx.Client, workers int) error {
-	enqueue := func(topic string, payload []byte) {
+	in.publish = func(ctx context.Context, topic string, payload []byte) error {
+		return mq.Publish(ctx, topic, 0, false, payload)
+	}
+	enqueue := func(topic string, payload []byte, ack func()) {
 		select {
-		case in.queue <- message{topic: topic, payload: payload}:
+		case in.queue <- message{topic: topic, payload: payload, ack: ack}:
 		case <-ctx.Done():
 		}
 	}
-	if err := mq.Subscribe(mqttx.AllTelemetry, 1, enqueue); err != nil {
+	if err := mq.SubscribeManualAck(mqttx.AllTelemetry, 1, enqueue); err != nil {
 		return err
 	}
-	if err := mq.Subscribe(mqttx.AllStatus, 1, enqueue); err != nil {
+	if err := mq.SubscribeManualAck(mqttx.AllStatus, 1, enqueue); err != nil {
 		return err
 	}
 	for i := 0; i < workers; i++ {
@@ -93,7 +134,7 @@ func (in *Ingestor) Start(ctx context.Context, mq *mqttx.Client, workers int) er
 				case <-ctx.Done():
 					return
 				case m := <-in.queue:
-					in.handle(ctx, m)
+					in.process(ctx, m, in.handle)
 				}
 			}
 		}()
@@ -101,46 +142,101 @@ func (in *Ingestor) Start(ctx context.Context, mq *mqttx.Client, workers int) er
 	return nil
 }
 
-func (in *Ingestor) handle(ctx context.Context, m message) {
-	homeID, kind, ok := mqttx.ParseHomeTopic(m.topic)
-	if !ok {
-		return
+// process runs handle until the message is stored or rejected, then
+// acknowledges it. It returns without acknowledging if ctx ends first.
+func (in *Ingestor) process(ctx context.Context, m message, handle func(context.Context, message) error) {
+	homeID, kind, _ := mqttx.ParseHomeTopic(m.topic)
+	if kind != mqttx.KindTelemetry && kind != mqttx.KindStatus {
+		kind = "unknown"
 	}
 	log := in.logger.With("home_id", homeID, "kind", kind)
-	if _, err := uuid.Parse(homeID); err != nil {
-		log.Warn("dropping message: bad home id in topic")
-		return
+	delay := firstRetry
+	for {
+		err := handle(ctx, m)
+		var rejected rejection
+		switch {
+		case err == nil:
+			metrics.IngestMessages.WithLabelValues(kind, "stored").Inc()
+			m.ack()
+			return
+		case errors.As(err, &rejected):
+			log.Warn("message rejected", "reason", rejected.reason)
+			metrics.IngestMessages.WithLabelValues(kind, "rejected").Inc()
+			m.ack()
+			return
+		case ctx.Err() != nil:
+			return
+		}
+		log.Error("message not stored yet, will retry", "err", err, "retry_in", delay.String())
+		metrics.IngestMessages.WithLabelValues(kind, "retried").Inc()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, maxRetry)
 	}
+}
 
+// permanent turns database errors that retrying can't fix (bad data, or the
+// home was deleted) into rejections.
+func permanent(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "23")) {
+		return reject("database refused it: %s", pg.Message)
+	}
+	return err
+}
+
+func (in *Ingestor) handle(ctx context.Context, m message) error {
+	homeID, kind, ok := mqttx.ParseHomeTopic(m.topic)
+	if !ok {
+		return reject("unexpected topic")
+	}
+	if _, err := uuid.Parse(homeID); err != nil {
+		return reject("bad home id in topic")
+	}
 	body, err := in.open(ctx, homeID, m.payload)
 	if err != nil {
-		log.Warn("dropping message", "err", err)
-		return
+		return err
 	}
-
 	switch kind {
 	case mqttx.KindTelemetry:
-		in.handleTelemetry(ctx, log, homeID, body)
+		var b Batch
+		if err := json.Unmarshal(body, &b); err != nil {
+			return reject("bad body: %v", err)
+		}
+		err := permanent(in.storeBatch(ctx, homeID, b))
+		var rejected rejection
+		if err == nil || errors.As(err, &rejected) {
+			// Also for a batch that can never be stored: the device must not
+			// keep sending it, with everything newer waiting behind it.
+			in.sendReceipt(ctx, homeID, b.Seq)
+		}
+		return err
 	case mqttx.KindStatus:
-		in.handleStatus(ctx, log, homeID, body)
+		return permanent(in.handleStatus(ctx, homeID, body))
 	}
+	return reject("unexpected message kind")
 }
 
 // open verifies the signature, refetching the secret once on failure so a
 // freshly rotated secret is picked up without waiting for the cache TTL.
 func (in *Ingestor) open(ctx context.Context, homeID string, payload []byte) (json.RawMessage, error) {
-	secret, err := in.secret(ctx, homeID, false)
-	if err != nil {
-		return nil, err
-	}
-	body, err := mqttx.Open(secret, payload)
-	if errors.Is(err, mqttx.ErrBadSignature) {
-		if secret, err = in.secret(ctx, homeID, true); err != nil {
+	for _, refetch := range []bool{false, true} {
+		secret, err := in.secret(ctx, homeID, refetch)
+		if err != nil {
 			return nil, err
 		}
-		body, err = mqttx.Open(secret, payload)
+		body, err := mqttx.Open(secret, payload)
+		if err == nil {
+			return body, nil
+		}
+		if !errors.Is(err, mqttx.ErrBadSignature) {
+			return nil, reject("%v", err)
+		}
 	}
-	return body, err
+	return nil, reject("invalid signature")
 }
 
 func (in *Ingestor) secret(ctx context.Context, homeID string, force bool) ([]byte, error) {
@@ -151,6 +247,9 @@ func (in *Ingestor) secret(ctx context.Context, homeID string, force bool) ([]by
 		return c.secret, nil
 	}
 	secret, err := in.secrets.DeviceSecret(ctx, homeID)
+	if errors.Is(err, home.ErrNotFound) {
+		return nil, reject("unknown home")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -160,53 +259,68 @@ func (in *Ingestor) secret(ctx context.Context, homeID string, force bool) ([]by
 	return secret, nil
 }
 
-func (in *Ingestor) handleTelemetry(ctx context.Context, log *slog.Logger, homeID string, body json.RawMessage) {
-	var b Batch
-	if err := json.Unmarshal(body, &b); err != nil {
-		log.Warn("dropping telemetry: bad body", "err", err)
+// sendReceipt is best effort: without it the device sends the batch again.
+func (in *Ingestor) sendReceipt(ctx context.Context, homeID string, seq uint64) {
+	secret, err := in.secret(ctx, homeID, false)
+	if err != nil {
 		return
 	}
+	payload, err := mqttx.Seal(secret, mqttx.Receipt{HomeID: homeID, Seq: seq})
+	if err != nil {
+		return
+	}
+	if err := in.publish(ctx, mqttx.ReceiptTopic(homeID), payload); err != nil {
+		in.logger.Warn("receipt not sent", "home_id", homeID, "seq", seq, "err", err)
+	}
+}
+
+// storeBatch validates and stores one batch whose signature has been checked.
+func (in *Ingestor) storeBatch(ctx context.Context, homeID string, b Batch) error {
 	now := time.Now()
-	if b.HomeID != homeID {
-		log.Warn("dropping telemetry: home id mismatch")
-		return
-	}
-	if d := now.Sub(b.SentAt); d > maxClockSkew || d < -maxClockSkew {
-		log.Warn("dropping telemetry: sent_at outside allowed skew", "sent_at", b.SentAt)
-		return
-	}
-	if len(b.Samples) > MaxBatchSamples {
-		log.Warn("dropping telemetry: batch too large", "samples", len(b.Samples))
-		return
+	switch {
+	case b.HomeID != homeID:
+		return reject("home id does not match the topic")
+	case b.SentAt.After(now.Add(maxClockSkew)):
+		return reject("sent_at %s is in the future", b.SentAt.Format(time.RFC3339))
+	case len(b.Samples) > MaxBatchSamples:
+		return reject("batch of %d samples is too large", len(b.Samples))
 	}
 
 	valid := make([]Sample, 0, len(b.Samples))
+	var lastErr error
 	for _, s := range b.Samples {
 		if err := s.Validate(now); err != nil {
-			log.Debug("dropping invalid sample", "err", err)
+			lastErr = err
 			continue
 		}
 		valid = append(valid, s)
 	}
 	if dropped := len(b.Samples) - len(valid); dropped > 0 {
-		log.Warn("invalid samples dropped", "dropped", dropped)
+		in.logger.Warn("invalid samples dropped", "home_id", homeID, "dropped", dropped, "last_error", lastErr)
 	}
 	if len(valid) == 0 {
-		return
+		return reject("no valid samples")
 	}
 	sort.Slice(valid, func(i, j int) bool { return valid[i].TS.Before(valid[j].TS) })
 
 	inserted, err := in.store.InsertSamples(ctx, homeID, valid)
 	if err != nil {
-		log.Error("store telemetry failed", "err", err)
-		return
+		return err
 	}
-	if err := in.store.TouchStatus(ctx, homeID, true, b.AgentVersion, b.Seq, &now); err != nil {
-		log.Error("update device status failed", "err", err)
+	// The agent was alive when it sent this, not when a queued copy arrived.
+	seen := b.SentAt
+	if seen.After(now) {
+		seen = now
 	}
-	log.Debug("telemetry stored", "samples", len(valid), "inserted", inserted, "seq", b.Seq)
+	if err := in.store.TouchStatus(ctx, homeID, true, b.AgentVersion, b.Seq, &seen); err != nil {
+		return fmt.Errorf("update device status: %w", err)
+	}
+	metrics.IngestSamples.Add(float64(inserted))
+	in.logger.Debug("telemetry stored", "home_id", homeID, "samples", len(valid), "inserted", inserted, "seq", b.Seq)
 
-	in.hub.Publish(homeID, valid[len(valid)-1])
+	if newest := valid[len(valid)-1]; now.Sub(newest.TS) < liveWindow {
+		in.hub.Publish(homeID, newest)
+	}
 
 	in.mu.Lock()
 	listeners := append([]Listener(nil), in.listeners...)
@@ -214,16 +328,14 @@ func (in *Ingestor) handleTelemetry(ctx context.Context, log *slog.Logger, homeI
 	for _, l := range listeners {
 		l(ctx, homeID, valid)
 	}
+	return nil
 }
 
-func (in *Ingestor) handleStatus(ctx context.Context, log *slog.Logger, homeID string, body json.RawMessage) {
+func (in *Ingestor) handleStatus(ctx context.Context, homeID string, body json.RawMessage) error {
 	var st StatusMsg
 	if err := json.Unmarshal(body, &st); err != nil || st.HomeID != homeID {
-		log.Warn("dropping status: bad body")
-		return
+		return reject("bad status body")
 	}
-	// Status messages are retained and the "offline" will is signed when the
-	// agent connects, so they are not subject to the freshness window.
 	// last_seen_at only moves forward for "online", and never into the future.
 	var at *time.Time
 	if st.Online {
@@ -234,8 +346,8 @@ func (in *Ingestor) handleStatus(ctx context.Context, log *slog.Logger, homeID s
 		at = &t
 	}
 	if err := in.store.TouchStatus(ctx, homeID, st.Online, st.AgentVersion, 0, at); err != nil {
-		log.Error("update device status failed", "err", err)
-		return
+		return err
 	}
-	log.Info("device status", "online", st.Online, "version", st.AgentVersion)
+	in.logger.Info("device status", "home_id", homeID, "online", st.Online, "version", st.AgentVersion)
+	return nil
 }

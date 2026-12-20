@@ -14,6 +14,7 @@ import (
 
 	"github.com/MuaazTasawar/watt/backend/internal/forecast"
 	"github.com/MuaazTasawar/watt/backend/internal/home"
+	"github.com/MuaazTasawar/watt/backend/internal/metrics"
 	"github.com/MuaazTasawar/watt/backend/internal/mqttx"
 	"github.com/MuaazTasawar/watt/backend/internal/optimizer"
 	"github.com/MuaazTasawar/watt/backend/internal/outage"
@@ -291,9 +292,11 @@ func (s *Service) Dispatch(ctx context.Context, planID *int64, c mqttx.Command) 
 	}
 	if err != nil {
 		_, _ = s.store.SetCommandStatus(ctx, c.ID, c.HomeID, "failed", "publish failed: "+err.Error(), time.Now())
+		metrics.Commands.WithLabelValues("failed").Inc()
 		rec.Status, rec.StatusReason = "failed", err.Error()
 		return rec, fmt.Errorf("dispatch command: %w", err)
 	}
+	metrics.Commands.WithLabelValues("sent").Inc()
 	s.logger.Info("command dispatched", "home_id", c.HomeID, "command_id", c.ID, "mode", c.Mode, "power_w", c.PowerW)
 	return rec, nil
 }
@@ -342,6 +345,7 @@ func (s *Service) StartAcks(ctx context.Context) error {
 			return
 		}
 		if updated {
+			metrics.Commands.WithLabelValues(a.Status).Inc()
 			s.logger.Info("command acknowledged", "home_id", homeID, "command_id", a.CommandID,
 				"status", a.Status, "reason", a.Reason)
 		}
@@ -369,6 +373,7 @@ func (s *Service) RunAutopilot(ctx context.Context) error {
 		}
 	}
 	if n, err := s.store.ExpireCommands(ctx); err == nil && n > 0 {
+		metrics.Commands.WithLabelValues("expired").Add(float64(n))
 		s.logger.Warn("commands expired without acknowledgement", "count", n)
 	}
 	_, _ = s.store.PrunePlans(ctx, time.Now().Add(-planRetention))

@@ -12,6 +12,7 @@ import (
 
 	"github.com/MuaazTasawar/watt/backend/internal/home"
 	"github.com/MuaazTasawar/watt/backend/internal/httpx"
+	"github.com/MuaazTasawar/watt/backend/internal/metrics"
 )
 
 const maxBuckets = 2000
@@ -117,6 +118,8 @@ func (h *Handler) live(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	metrics.LiveConnections.Inc()
+	defer metrics.LiveConnections.Dec()
 
 	ctx := conn.CloseRead(r.Context()) // we never read; this handles pings/close
 	ch, unsubscribe := h.hub.Subscribe(hm.ID)

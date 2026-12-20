@@ -1,0 +1,22 @@
+# HTTPS for everything. Caddy fetches and renews the certificate itself
+# (Let's Encrypt), or uses its own local authority when the domain is localhost.
+{$WATT_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	# Edge agents: MQTT over WebSocket, wss://<domain>/mqtt
+	handle /mqtt {
+		reverse_proxy mqtt:9001
+	}
+
+	# X-Forwarded-For is set to the real client here; what a client sends in it
+	# is discarded. No access log: live-data URLs carry a short-lived token,
+	# and the API logs every request without its query string.
+	handle {
+		reverse_proxy api:8080
+	}
+}

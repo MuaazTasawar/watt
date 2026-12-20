@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/MuaazTasawar/watt/backend/internal/metrics"
 )
 
 // Job is one unit of periodic work.
@@ -76,6 +78,7 @@ func (s *Scheduler) runOnce(ctx context.Context, name string, timeout time.Durat
 	defer cancel()
 	start := time.Now()
 	err = safeRun(runCtx, job)
+	metrics.ObserveJob(name, err)
 	if err != nil {
 		log.Error("job failed", "err", err, "duration_ms", time.Since(start).Milliseconds())
 		return

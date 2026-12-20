@@ -7,6 +7,7 @@
 //	watt/v1/homes/{homeID}/status      edge  -> cloud  (QoS 1, retained, LWT)
 //	watt/v1/homes/{homeID}/commands    cloud -> edge   (QoS 1)
 //	watt/v1/homes/{homeID}/acks        edge  -> cloud  (QoS 1)
+//	watt/v1/homes/{homeID}/receipts    cloud -> edge   (QoS 0)
 package mqttx
 
 import (
@@ -22,6 +23,7 @@ const (
 	KindStatus    = "status"
 	KindCommands  = "commands"
 	KindAcks      = "acks"
+	KindReceipts  = "receipts"
 )
 
 // Wildcard subscriptions used by the cloud.
@@ -35,6 +37,7 @@ func TelemetryTopic(homeID string) string { return prefix + homeID + "/" + KindT
 func StatusTopic(homeID string) string    { return prefix + homeID + "/" + KindStatus }
 func CommandTopic(homeID string) string   { return prefix + homeID + "/" + KindCommands }
 func AckTopic(homeID string) string       { return prefix + homeID + "/" + KindAcks }
+func ReceiptTopic(homeID string) string   { return prefix + homeID + "/" + KindReceipts }
 
 // ParseHomeTopic splits "watt/v1/homes/{id}/{kind}".
 func ParseHomeTopic(topic string) (homeID, kind string, ok bool) {
@@ -69,6 +72,13 @@ type Command struct {
 	IssuedAt  time.Time `json:"issued_at"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Reason    string    `json:"reason,omitempty"`
+}
+
+// Receipt tells a device that a telemetry batch is safely stored (or can
+// never be), so it may delete its copy. Losing one only causes a resend.
+type Receipt struct {
+	HomeID string `json:"home_id"`
+	Seq    uint64 `json:"seq"`
 }
 
 // Ack statuses.
